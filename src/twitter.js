@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import Parser from "rss-parser";
 import { Rettiwt, TweetFilter } from "rettiwt-api";
 import { recordSession } from "./session.js";
@@ -15,20 +16,123 @@ const NITTER_INSTANCES = [
   "https://nitter.privacyredirect.com",
 ];
 
+const PUBLIC_BEARER_TOKEN =
+  "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+
 let authenticatedClient = null;
 let authenticatedClientChecked = false;
+let derivedApiKeyPromise = null;
 
-function getAuthenticatedClient() {
+function parseCookiePairs(cookieString) {
+  const map = {};
+  for (const part of cookieString.split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) map[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return map;
+}
+
+// Rettiwt only accepts a base64-encoded cookie string that contains auth_token,
+// ct0 and twid together. A bare auth_token is rejected as "Invalid
+// authentication data", so we complete the missing cookies ourselves by asking
+// x.com (which returns ct0 and the user's id for a valid auth_token session).
+function cleanPastedToken(raw) {
+  let val = raw.trim().replace(/^["']|["']$/g, "").replace(/[;,]+$/, "").trim();
+  // If the whole browser cookie header was pasted, keep only auth_token's value
+  const m = val.match(/auth_token\s*=\s*([A-Za-z0-9%_-]+)/);
+  if (m) val = m[1];
+  val = val.replace(/^["']+|["']+$/g, "");
+  if (/\s/.test(val)) val = val.replace(/\s+/g, "");
+  return val;
+}
+
+async function deriveApiKey(rawToken) {
+  const token = cleanPastedToken(rawToken);
+  // A real auth_token is 40 hex characters; anything else won't be accepted
+  if (!/^[0-9a-fA-F]{40}$/.test(token)) {
+    throw new Error(
+      `the value doesn't look like an auth_token (expected 40 letters/digits, got ${token.length} characters` +
+        `${/[^0-9a-zA-Z%_-]/.test(token) ? ", contains unusual characters" : ""}) — open x.com, press F12 -> Application -> Cookies -> https://x.com, and copy the exact value of the auth_token cookie`
+    );
+  }
+  let cookieString = `auth_token=${token}`;
+  const cookies = parseCookiePairs(cookieString);
+  const wanted = ["auth_token", "ct0", "twid", "kdt"];
+  const hasAll = () => cookies.auth_token && cookies.ct0 && cookies.twid;
+
+  if (!hasAll()) {
+    const headers = {
+      authority: "x.com",
+      "accept-language": "en-US,en;q=0.9",
+      "cache-control": "no-cache",
+      referer: "https://x.com",
+      origin: "https://x.com",
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "x-twitter-active-user": "yes",
+      "x-twitter-client-language": "en",
+      "x-twitter-auth-type": "RespondAsUser",
+      authorization: `Bearer ${PUBLIC_BEARER_TOKEN}`,
+    };
+    // x.com requires a ct0 CSRF token that matches the ct0 cookie. When only an
+    // auth_token is pasted, there is no ct0 yet — generate one client-side like
+    // the browser does, so the session check is accepted and x.com sets the
+    // matching ct0 cookie in its response.
+    if (!cookies.ct0) {
+      cookies.ct0 = randomBytes(16).toString("hex");
+    }
+    headers.cookie = Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join("; ");
+    headers["x-csrf-token"] = cookies.ct0;
+    let res;
+    try {
+      res = await fetch("https://x.com/i/api/1.1/account/verify_credentials.json", { headers });
+    } catch (err) {
+      throw new Error(`could not reach x.com to complete the sign-in (${err.cause?.code ?? err.message}) — check the machine's internet access`);
+    }
+    for (const c of res.headers.getSetCookie?.() ?? []) {
+      const [pair] = c.split(";");
+      const i = pair.indexOf("=");
+      if (i > 0) {
+        const k = pair.slice(0, i).trim();
+        if (wanted.includes(k)) cookies[k] = pair.slice(i + 1).trim();
+      }
+    }
+    if (!cookies.twid && res.ok) {
+      const me = await res.json().catch(() => null);
+      if (me?.id_str) cookies.twid = `"u=${me.id_str}"`;
+    }
+    if (!hasAll()) {
+      // Distinguish "token refused" from "x.com changed something" so the
+      // operator knows whether re-copying the cookie can help.
+      const body = await res.json().catch(() => null);
+      const xReason = body?.errors?.[0]?.message ? ` — x.com said: \"${body.errors[0].message}\" (code ${body.errors[0].code})` : "";
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`x.com refused the sign-in (HTTP ${res.status}${xReason}) — the auth_token is expired, was copied incorrectly, or X blocked the sign-in from this machine's IP; try re-copying the auth_token cookie after a fresh reload of x.com, and if it still fails, see README for the public-feed fallback`);
+      }
+      throw new Error(`x.com did not return a complete session (HTTP ${res.status}) — its sign-in flow may have changed`);
+    }
+  }
+  const merged = wanted.filter((k) => cookies[k]).map((k) => `${k}=${cookies[k]};`).join("");
+  return Buffer.from(merged).toString("base64");
+}
+
+async function getAuthenticatedClient() {
   const token = process.env.TWITTER_AUTH_TOKEN;
   if (!token) return null;
   if (!authenticatedClient && !authenticatedClientChecked) {
+    authenticatedClientChecked = true;
+    // Short fingerprint so the operator can confirm the bot is reading the
+    // value they just pasted (first 4 chars are not enough to restore it).
+    const raw = token.trim();
+    const fp = createHash("sha256").update(raw).digest("hex").slice(0, 8);
+    console.log(`[twitter] TWITTER_AUTH_TOKEN loaded: length ${raw.length}, fingerprint ${fp}`);
     try {
-      authenticatedClient = new Rettiwt({ apiKey: token });
-      authenticatedClientChecked = true;
+      derivedApiKeyPromise ??= deriveApiKey(token);
+      const apiKey = await derivedApiKeyPromise;
+      authenticatedClient = new Rettiwt({ apiKey });
       console.log("[twitter] using authenticated session from TWITTER_AUTH_TOKEN");
     } catch (err) {
+      derivedApiKeyPromise = null;
       console.error(`[twitter] invalid TWITTER_AUTH_TOKEN (${err.message}); falling back to public feeds`);
-      authenticatedClientChecked = true;
       authenticatedClient = null;
     }
   }
@@ -36,16 +140,20 @@ function getAuthenticatedClient() {
 }
 
 export async function verifySession() {
-  const client = getAuthenticatedClient();
-  if (!client) {
+  if (!process.env.TWITTER_AUTH_TOKEN) {
     return { ok: false, message: "No TWITTER_AUTH_TOKEN set in .env — using public mirror feeds only." };
+  }
+  const client = await getAuthenticatedClient();
+  if (!client) {
+    return { ok: false, message: "Your Twitter token was rejected — see the console for details. Public mirror feeds are used in the meantime." };
   }
   try {
     const me = await client.user.details();
     await recordSession("user", me.userName ?? me.id);
     return { ok: true, username: me.userName, message: `Signed in as @${me.userName}.` };
   } catch (err) {
-    return { ok: false, message: `Your Twitter token was rejected (${err.message}). Generate a fresh one from your browser cookies and update .env — until then public mirror feeds are used, which are slower and less reliable.` };
+    const status = err.status ? ` (HTTP ${err.status})` : "";
+    return { ok: false, message: `Signed in, but checking the account failed${status}: ${err.message}. Public mirror feeds are used until the next successful check.` };
   }
 }
 
@@ -67,7 +175,7 @@ function fromRettiwtTweet(t) {
 }
 
 async function fetchViaAuthenticated(username, count = 20) {
-  const client = getAuthenticatedClient();
+  const client = await getAuthenticatedClient();
   const user = await client.user.details(username);
   if (!user?.id) throw new Error(`could not resolve @${username}`);
   const timeline = await client.user.timeline(user.id, count);
@@ -128,7 +236,7 @@ async function fetchViaMirror(username) {
 }
 
 export async function fetchLatestTweets(username, count = 20) {
-  const client = getAuthenticatedClient();
+  const client = await getAuthenticatedClient();
   if (client) {
     try {
       const tweets = await fetchViaAuthenticated(username, count);
